@@ -21,13 +21,17 @@ export interface ServerErrorMsg {
   type: "error";
   message: string;
 }
+export interface ServerAuthFailedMsg {
+  type: "auth_failed";
+}
 
 export type ServerMsg =
   | ServerJoinedMsg
   | ServerReadyMsg
   | ServerPeerDisconnectedMsg
   | ServerRoomFullMsg
-  | ServerErrorMsg;
+  | ServerErrorMsg
+  | ServerAuthFailedMsg;
 
 // === Game messages (relayed peer-to-peer through the room) ===
 

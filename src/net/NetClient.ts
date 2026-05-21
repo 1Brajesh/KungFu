@@ -28,10 +28,11 @@ export class NetClient {
   onInput?: (msg: InputMsg) => void;
   onState?: (msg: StateMsg) => void;
 
-  connect(code: string): Promise<void> {
+  connect(code: string, token?: string): Promise<void> {
     this.code = code;
     this.state = "connecting";
-    const url = `${RELAY_URL}/${encodeURIComponent(code)}`;
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    const url = `${RELAY_URL}/${encodeURIComponent(code)}${qs}`;
     return new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url);
       this.ws = ws;
@@ -81,6 +82,10 @@ export class NetClient {
         break;
       case "room_full":
         this.onError?.("Room is full");
+        this.close();
+        break;
+      case "auth_failed":
+        this.onError?.("Wrong host password");
         this.close();
         break;
       case "error":

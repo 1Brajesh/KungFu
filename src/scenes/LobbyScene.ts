@@ -19,6 +19,14 @@ export class LobbyScene extends Phaser.Scene {
     super("LobbyScene");
   }
 
+  preload() {
+    this.load.audio("bgm-main", "/sounds/Bamboo%20Grove%20Duel.mp3");
+    const sfx = ["hit-light", "hit-heavy", "block", "dodge", "jump", "knockdown", "ko", "victory", "whiff", "footstep", "land", "crouch", "spin-attack"];
+    for (const s of sfx) {
+      this.load.audio(`sfx-${s}`, `/sounds/${s}.mp3`);
+    }
+  }
+
   create() {
     this.cameras.main.setBackgroundColor("#1a1a2e");
 
@@ -117,6 +125,13 @@ export class LobbyScene extends Phaser.Scene {
   }
 
   private async startCreate() {
+    let token = localStorage.getItem("kungfu-host-token") ?? "";
+    if (!token) {
+      token = window.prompt("Host password:")?.trim() ?? "";
+      if (!token) return;
+      localStorage.setItem("kungfu-host-token", token);
+    }
+
     this.setView("creating");
     this.statusText.setText("Creating room...");
     this.codeText.setText("");
@@ -130,7 +145,7 @@ export class LobbyScene extends Phaser.Scene {
     this.wireClientEvents(client);
 
     try {
-      await client.connect(code);
+      await client.connect(code, token);
       // After connect, the server will send 'joined' which sets the view to waiting
     } catch (e) {
       this.showError("Could not reach server. Try again.");
@@ -188,6 +203,9 @@ export class LobbyScene extends Phaser.Scene {
       this.subText.setText("Waiting for someone to rejoin...");
     };
     client.onError = (msg) => {
+      if (msg === "Wrong host password") {
+        localStorage.removeItem("kungfu-host-token");
+      }
       this.showError(msg);
     };
     client.onClose = () => {

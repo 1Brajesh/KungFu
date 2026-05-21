@@ -55,6 +55,8 @@ export class Fighter {
   private currentAttackDamage = 0;
   private lastPunchEndedAt = 0;
   private lastDodgeAt = 0;
+  private lastFootstepAt = 0;
+  private wasOnFloor = true;
   private static readonly DODGE_COOLDOWN_MS = 800;
   private static readonly COMBO_WINDOW_MS = 400;
 
@@ -96,6 +98,9 @@ export class Fighter {
         ) {
           if (anim.key.endsWith("-attack1")) {
             this.lastPunchEndedAt = performance.now();
+          }
+          if (!this.attackHasLanded) {
+            this.playSfx("sfx-whiff", 0.4);
           }
           this.isAttacking = false;
           this.attackHasLanded = false;
@@ -153,6 +158,7 @@ export class Fighter {
     const body = this.sprite.body as Phaser.Physics.Arcade.Body;
     body.setVelocityX(0);
     this.sprite.play(`${this.spriteKey}-victory`);
+    this.playSfx("sfx-victory", 0.8);
   }
 
   /**
@@ -197,6 +203,12 @@ export class Fighter {
     if (this.state === "death" || this.state === "victory") return;
 
     const body = this.sprite.body as Phaser.Physics.Arcade.Body;
+
+    const onFloor = body.onFloor();
+    if (onFloor && !this.wasOnFloor) {
+      this.playSfx("sfx-land", 0.5);
+    }
+    this.wasOnFloor = onFloor;
 
     if (this.opponent && !this.opponent.isAlive()) {
       body.setVelocityX(0);
@@ -292,6 +304,7 @@ export class Fighter {
 
     if (this.input.jumpJustPressed && body.onFloor()) {
       body.setVelocityY(this.jumpVelocity);
+      this.playSfx("sfx-jump", 0.4);
     }
 
     const left = this.input.leftDown;
@@ -312,6 +325,14 @@ export class Fighter {
       this.transitionTo("idle");
     }
 
+    if (this.state === "run") {
+      const now = performance.now();
+      if (now - this.lastFootstepAt > 350) {
+        this.lastFootstepAt = now;
+        this.playSfx("sfx-footstep", 0.25);
+      }
+    }
+
     this.applyFacing();
   }
 
@@ -325,6 +346,7 @@ export class Fighter {
     // in block state — no anim interrupt, no knockback.
     if (this.state === "block") {
       this.hp = Math.max(0, this.hp - 1);
+      this.playSfx("sfx-block", 0.5);
       return;
     }
 
@@ -341,6 +363,7 @@ export class Fighter {
       this.isAttacking = false;
       body.setVelocityX(0); // corpse does not slide
       this.sprite.play(`${this.spriteKey}-death`);
+      this.playSfx("sfx-ko", 0.9);
       // The killing blow happens on the attacker's frame; gameOver will
       // halt fighter.update() next frame, so trigger victory on the
       // survivor right now while we still have the chance.
@@ -352,11 +375,15 @@ export class Fighter {
       this.isAttacking = false;
       body.setVelocityX(knockbackDir * 350);
       this.sprite.play(`${this.spriteKey}-knockdown`);
+      this.playSfx("sfx-hit-heavy", 0.8);
+      // Body-hits-floor thud follows the impact; delay matches mid-anim.
+      this.sprite.scene.time.delayedCall(400, () => this.playSfx("sfx-knockdown", 0.6));
     } else {
       this.state = "hit";
       this.isAttacking = false;
       body.setVelocityX(knockbackDir * 200);
       this.sprite.play(`${this.spriteKey}-hit`);
+      this.playSfx("sfx-hit-light", 0.7);
     }
   }
 
@@ -396,6 +423,7 @@ export class Fighter {
 
   private transitionTo(s: FighterStateName) {
     if (this.state === s) return;
+    if (s === "crouch") this.playSfx("sfx-crouch", 0.3);
     this.state = s;
     this.playAnim(s);
   }
@@ -450,6 +478,7 @@ export class Fighter {
     // the name). Give an upward impulse so the spin frames play at
     // altitude; gravity brings the fighter back down to land naturally.
     body.setVelocityY(-300);
+    this.playSfx("sfx-spin-attack", 0.7);
   }
 
   private startCombo() {
@@ -471,5 +500,13 @@ export class Fighter {
     const body = this.sprite.body as Phaser.Physics.Arcade.Body;
     const dir = this.facing === "right" ? 1 : -1;
     body.setVelocityX(dir * 800);
+    this.playSfx("sfx-dodge", 0.6);
+  }
+
+  private playSfx(key: string, volume = 0.7) {
+    const scene = this.sprite.scene;
+    if (scene.cache.audio.has(key)) {
+      scene.sound.play(key, { volume });
+    }
   }
 }

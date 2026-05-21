@@ -11,14 +11,17 @@
 
 export interface Env {
   ROOM: DurableObjectNamespace;
+  HOST_TOKEN?: string;
 }
 
 export class Room implements DurableObject {
   state: DurableObjectState;
+  env: Env;
   clients: WebSocket[] = [];
 
-  constructor(state: DurableObjectState) {
+  constructor(state: DurableObjectState, env: Env) {
     this.state = state;
+    this.env = env;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -35,6 +38,21 @@ export class Room implements DurableObject {
       server.send(JSON.stringify({ type: "room_full" }));
       server.close(1013, "Room full");
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    // Host (first-in) must present the correct token. Guests (second-in,
+    // joining an existing room) don't need it.
+    if (this.clients.length === 0 && this.env.HOST_TOKEN) {
+      const url = new URL(request.url);
+      const token = url.searchParams.get("token") ?? "";
+      if (token !== this.env.HOST_TOKEN) {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        server.accept();
+        server.send(JSON.stringify({ type: "auth_failed" }));
+        server.close(1008, "Not authorized to host");
+        return new Response(null, { status: 101, webSocket: client });
+      }
     }
 
     const pair = new WebSocketPair();

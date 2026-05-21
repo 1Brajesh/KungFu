@@ -3,7 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Kung Fu" />
     <title>KungFu</title>
+    <script data-goatcounter="https://kungfu.goatcounter.com/count"
+            async src="//gc.zgo.at/count.js"></script>
     <style>
       html, body {
         margin: 0; padding: 0; background: #111;
@@ -19,6 +25,14 @@
         justify-content: center;
       }
       #game, #game canvas { touch-action: none; }
+      /* In fullscreen, lift the 960×540 cap so the canvas fills the screen. */
+      :fullscreen #game,
+      :-webkit-full-screen #game {
+        width: 100vw;
+        height: 100vh;
+        max-width: none;
+        max-height: none;
+      }
       /* Cap game container at native game size on desktop so Phaser FIT
          doesn't upscale; on small viewports it shrinks to fit.
          100svh = "small viewport height" — the always-visible area on
@@ -45,9 +59,9 @@
         width: 64px;
         height: 64px;
         border-radius: 50%;
-        border: 2px solid rgba(255,255,255,0.45);
-        background: rgba(40,40,80,0.55);
-        color: #fff;
+        border: 1.5px solid rgba(255,255,255,0.25);
+        background: rgba(40,40,80,0.25);
+        color: rgba(255,255,255,0.7);
         font-size: 18px;
         font-weight: 700;
         display: flex;
@@ -58,20 +72,108 @@
         -webkit-tap-highlight-color: transparent;
       }
       #touch-overlay .btn.pressed {
-        background: rgba(120,120,200,0.85);
-        border-color: rgba(255,255,255,0.9);
+        background: rgba(120,120,200,0.7);
+        border-color: rgba(255,255,255,0.8);
+        color: #fff;
       }
       /* D-pad on the bottom-left */
-      #t-left  { bottom: 76px; left: 16px; }
-      #t-right { bottom: 76px; left: 148px; }
-      #t-up    { bottom: 152px; left: 82px; }
-      #t-down  { bottom: 8px;   left: 82px; }
+      /* Tight cross: bounding boxes flush. L/R bottom unchanged so PKH/BD
+         centerline alignment still holds. */
+      #t-left  { bottom: 76px;  left: 16px; }
+      #t-right { bottom: 76px;  left: 144px; }
+      #t-up    { bottom: 140px; left: 80px; }
+      #t-down  { bottom: 12px;  left: 80px; }
       /* Action grid on the bottom-right */
-      #t-punch { bottom: 144px; right: 200px; }
-      #t-kick  { bottom: 144px; right: 124px; }
-      #t-heavy { bottom: 144px; right: 16px; background: rgba(80,40,40,0.6); }
-      #t-block { bottom: 64px;  right: 162px; background: rgba(40,80,40,0.6); }
-      #t-dodge { bottom: 64px;  right: 70px;  background: rgba(80,80,40,0.6); }
+      /* Landscape / wide: 12px gap between PKH and BD; gap midline at
+         L/R-arrows center (108 = 76+32). PKH bottom=114 (top 178),
+         BD bottom=38 (top 102), midpoint (114+102)/2 = 108. */
+      #t-punch { bottom: 114px; right: 160px; }
+      #t-kick  { bottom: 114px; right: 88px; }
+      #t-heavy { bottom: 114px; right: 16px; background: rgba(80,40,40,0.3); }
+      #t-block { bottom: 38px;  right: 124px; background: rgba(40,80,40,0.3); }
+      #t-dodge { bottom: 38px;  right: 52px;  background: rgba(80,80,40,0.3); }
+
+      /* Narrow portrait phones: shrink buttons and tighten layout so the
+         d-pad and action grid don't collide in the middle. */
+      @media (max-width: 500px) {
+        #touch-overlay .btn {
+          width: 48px;
+          height: 48px;
+          font-size: 15px;
+          border-width: 1.5px;
+        }
+        /* Tight cross: bounding boxes flush. L/R bottom unchanged. */
+        #t-left  { bottom: 64px;  left: 8px; }
+        #t-right { bottom: 64px;  left: 104px; }
+        #t-up    { bottom: 112px; left: 56px; }
+        #t-down  { bottom: 16px;  left: 56px; }
+        /* Portrait: 12px gap between PKH and BD; gap midline at L/R
+           center (88 = 64+24). PKH bottom=94 (top 142), BD bottom=34
+           (top 82), midpoint (94+82)/2 = 88. */
+        #t-punch { bottom: 94px; right: 136px; }
+        #t-kick  { bottom: 94px; right: 72px; }
+        #t-heavy { bottom: 94px; right: 8px; }
+        #t-block { bottom: 34px; right: 104px; }
+        #t-dodge { bottom: 34px; right: 40px; }
+      }
+
+      #lobby-button,
+      #fullscreen-button,
+      #mute-button {
+        position: fixed;
+        right: 8px;
+        z-index: 300;
+        padding: 5px 12px;
+        border-radius: 14px;
+        border: 1px solid rgba(255,255,255,0.3);
+        background: rgba(40,40,80,0.4);
+        color: rgba(255,255,255,0.85);
+        font-family: -apple-system, system-ui, sans-serif;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+        cursor: pointer;
+        touch-action: manipulation;
+        -webkit-tap-highlight-color: transparent;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      #lobby-button      { top: 8px; }
+      #fullscreen-button { top: 40px; }
+      #mute-button       { top: 72px; }
+      #mute-button.muted {
+        text-decoration: line-through;
+        opacity: 0.5;
+      }
+
+      #post-game-button {
+        position: fixed;
+        left: 50%;
+        top: 28%;
+        transform: translate(-50%, -50%);
+        z-index: 200;
+        padding: 10px 24px;
+        font-size: 17px;
+        font-weight: 700;
+        color: #fff;
+        background: rgba(51, 51, 102, 0.95);
+        border: 2px solid #ffd700;
+        border-radius: 10px;
+        cursor: pointer;
+        font-family: -apple-system, system-ui, sans-serif;
+        touch-action: none;
+        -webkit-tap-highlight-color: transparent;
+        -webkit-user-select: none;
+        user-select: none;
+        opacity: 0;
+        transition: opacity 250ms ease-in;
+      }
+      #post-game-button.visible {
+        opacity: 1;
+      }
+      #post-game-button:active {
+        background: rgba(102, 102, 204, 0.95);
+      }
     </style>
   </head>
   <body>

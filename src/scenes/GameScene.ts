@@ -24,6 +24,13 @@ interface SheetSpec {
   repeat: number;
 }
 
+const BACKGROUNDS = [
+  "bamboo-forest",
+  "mountain-panorama",
+  "mountain-panorama2",
+  "pagoda-sunset",
+];
+
 const FIGHTER_SHEETS: SheetSpec[] = [
   { anim: "idle",      file: "Idle",      frames: 16, frameRate: 12, repeat: -1 },
   { anim: "run",       file: "Run",       frames: 16, frameRate: 18, repeat: -1 },
@@ -73,6 +80,7 @@ export class GameScene extends Phaser.Scene {
 
   // Touch input (only set on touch devices)
   private touchInput: TouchInput | null = null;
+  private bgm: Phaser.Sound.BaseSound | null = null;
   private unmountTouch: (() => void) | null = null;
 
   constructor() {
@@ -96,12 +104,28 @@ export class GameScene extends Phaser.Scene {
         frameHeight: FRAME_H,
       });
     }
+    for (const bg of BACKGROUNDS) {
+      this.load.image(`bg-${bg}`, `/sprites/background/${bg}.png`);
+    }
   }
 
   create() {
     this.cameras.main.setBackgroundColor("#222533");
 
     this.physics.world.setBounds(0, 0, WORLD_W, GROUND_Y);
+
+    const bgKey = `bg-${BACKGROUNDS[Math.floor(Math.random() * BACKGROUNDS.length)]}`;
+    this.add.image(WORLD_W / 2, WORLD_H / 2, bgKey).setDisplaySize(WORLD_W, WORLD_H);
+
+    if (this.cache.audio.has("bgm-main")) {
+      const playing = this.sound.getAll("bgm-main").find((s) => s.isPlaying);
+      if (playing) {
+        this.bgm = playing;
+      } else {
+        this.bgm = this.sound.add("bgm-main", { loop: true, volume: 0.3 });
+        this.bgm.play();
+      }
+    }
 
     const groundHeight = WORLD_H - GROUND_Y;
     this.add.rectangle(WORLD_W / 2, GROUND_Y + groundHeight / 2, WORLD_W, groundHeight, 0x2b1d10);
@@ -372,24 +396,24 @@ export class GameScene extends Phaser.Scene {
       strokeThickness: 6,
     }).setOrigin(0.5);
 
-    const restartHint = this.mode === "online"
-      ? "Press R to return to lobby"
-      : "Press R to restart";
-    this.add.text(WORLD_W / 2, WORLD_H / 2 + 40, restartHint, {
-      fontSize: "20px",
-      color: "#ffffff",
-    }).setOrigin(0.5);
-
-    this.input.keyboard?.once("keydown-R", () => this.handleRestart());
+    const label = this.mode === "online" ? "Back to Lobby" : "Restart";
+    this.addActionButton(50, label, () => this.handleRestart());
   }
 
   private handleRestart() {
     if (this.mode === "online") {
-      this.client?.close();
-      this.scene.start("LobbyScene");
+      this.returnToLobby();
     } else {
       this.scene.restart({ mode: "local" });
     }
+  }
+
+  public returnToLobby() {
+    this.bgm?.stop();
+    this.bgm?.destroy();
+    this.bgm = null;
+    this.client?.close();
+    this.scene.start("LobbyScene");
   }
 
   private handlePeerDisconnect() {
@@ -401,13 +425,35 @@ export class GameScene extends Phaser.Scene {
       stroke: "#000000",
       strokeThickness: 6,
     }).setOrigin(0.5);
-    this.add.text(WORLD_W / 2, WORLD_H / 2 + 40, "Press R to return to lobby", {
-      fontSize: "20px",
-      color: "#ffffff",
-    }).setOrigin(0.5);
-    this.input.keyboard?.once("keydown-R", () => {
-      this.client?.close();
-      this.scene.start("LobbyScene");
+    this.addActionButton(50, "Back to Lobby", () => {
+      this.returnToLobby();
+    });
+  }
+
+  private addActionButton(_yOffset: number, label: string, action: () => void) {
+    document.getElementById("post-game-button")?.remove();
+
+    const btn = document.createElement("button");
+    btn.id = "post-game-button";
+    btn.textContent = label;
+    document.body.appendChild(btn);
+
+    let fired = false;
+    const fire = (e?: Event) => {
+      e?.preventDefault();
+      if (fired) return;
+      fired = true;
+      btn.remove();
+      action();
+    };
+
+    const revealTimer = window.setTimeout(() => btn.classList.add("visible"), 1500);
+
+    btn.addEventListener("pointerdown", fire);
+    this.input.keyboard?.once("keydown-R", () => fire());
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      window.clearTimeout(revealTimer);
+      btn.remove();
     });
   }
 }

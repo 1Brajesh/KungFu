@@ -8,3 +8,7 @@ Assets/PSD/
 Assets/Samurai/
 Assets/Samurai_Archer/
 Assets/Samurai_Commander/
+# Stray ElevenLabs/Suno downloads dropped in Assets/ root
+Assets/A_short_sharp_fist_*.mp3
+# Local Claude scratch
+readme-by-claude.txt
