@@ -24,6 +24,14 @@ export interface ServerErrorMsg {
 export interface ServerAuthFailedMsg {
   type: "auth_failed";
 }
+/** Sent to someone creating a room whose code is already in use: pick another. */
+export interface ServerRoomTakenMsg {
+  type: "room_taken";
+}
+/** Sent to someone joining a code that has no host waiting. */
+export interface ServerNoRoomMsg {
+  type: "no_room";
+}
 
 export type ServerMsg =
   | ServerJoinedMsg
@@ -31,12 +39,14 @@ export type ServerMsg =
   | ServerPeerDisconnectedMsg
   | ServerRoomFullMsg
   | ServerErrorMsg
-  | ServerAuthFailedMsg;
+  | ServerAuthFailedMsg
+  | ServerRoomTakenMsg
+  | ServerNoRoomMsg;
 
 // === Game messages (relayed peer-to-peer through the room) ===
 
-// Guest -> Host: raw key state every frame. Host derives JustPressed locally
-// by diffing against the previous frame.
+// Guest -> Host: raw key state, sent when it changes plus a heartbeat. The
+// host turns up-to-down changes into presses (see NetworkInput).
 export interface InputMsg {
   type: "input";
   leftDown: boolean;
@@ -50,7 +60,7 @@ export interface InputMsg {
   dodgeDown: boolean;
 }
 
-// Host -> Guest: full snapshot of both fighters every frame.
+// Host -> Guest: full snapshot of both fighters, up to 60 times a second.
 export interface FighterSnap {
   x: number;
   y: number;
@@ -59,6 +69,7 @@ export interface FighterSnap {
   anim: string;
   frame: number; // 1-indexed Phaser frame index inside the current anim
   hp: number;
+  guard: number;
 }
 
 export interface StateMsg {

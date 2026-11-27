@@ -12,3 +12,6 @@ Assets/Samurai_Commander/
 Assets/A_short_sharp_fist_*.mp3
 # Local Claude scratch
 readme-by-claude.txt
+
+# Local relay secrets for wrangler dev
+worker/.dev.vars

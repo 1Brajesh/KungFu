@@ -12,6 +12,7 @@ export type FighterStateName =
   | "death"
   | "victory"
   | "knockdown"
+  | "guardbreak"
   | "crouch"
   | "lowkick"
   | "block"
@@ -34,12 +35,41 @@ export interface FighterConfig {
   tint?: number;
 }
 
+export interface FighterSnapshot {
+  x: number;
+  y: number;
+  facing: 0 | 1;
+  state: string;
+  anim: string;
+  frame: number;
+  hp: number;
+  guard?: number;
+}
+
 const ATTACK_DAMAGE = 10;
+export const MAX_GUARD = 100;
+
+/** Knockback slows by this factor per 1/60 s, whatever the screen's refresh rate. */
+const KNOCKBACK_DECAY_PER_60TH = 0.9;
+const MS_PER_60TH = 1000 / 60;
+
+const ATTACK_STATES: readonly FighterStateName[] = [
+  "attack1",
+  "attack2",
+  "lowkick",
+  "heavy",
+  "combo",
+  "downsmash",
+];
+
+/** States where the fighter is sliding from a hit or roll and ignores input. */
+const SLIDE_STATES: readonly FighterStateName[] = ["hit", "knockdown", "dodge", "guardbreak"];
 
 export class Fighter {
   readonly sprite: Phaser.Physics.Arcade.Sprite;
   readonly maxHp: number;
   hp: number;
+  guard = MAX_GUARD;
   facing: "left" | "right";
   state: FighterStateName = "idle";
 
@@ -53,12 +83,26 @@ export class Fighter {
   private isAttacking = false;
   private attackHasLanded = false;
   private currentAttackDamage = 0;
+  private currentAttackLow = false;
   private lastPunchEndedAt = 0;
   private lastDodgeAt = 0;
+  private lastBlockedAt = 0;
   private lastFootstepAt = 0;
   private wasOnFloor = true;
-  private static readonly DODGE_COOLDOWN_MS = 800;
+
+  /** Measured from the start of the roll (about 615 ms long), so roughly 0.5 s of recovery. */
+  private static readonly DODGE_COOLDOWN_MS = 1100;
+  /** Only the first half of the roll avoids hits. */
+  private static readonly DODGE_INVULN_MS = 300;
   private static readonly COMBO_WINDOW_MS = 400;
+  /** Guard lost per point of blocked damage: three punches or two heavies break it. */
+  private static readonly GUARD_COST_PER_DAMAGE = 3;
+  /** Share of a blocked hit's damage that still gets through. */
+  private static readonly CHIP_FRACTION = 0.2;
+  private static readonly GUARD_REGEN_PER_SEC = 30;
+  private static readonly GUARD_REGEN_DELAY_MS = 600;
+  /** After a guard break, blocking needs this much guard back. */
+  private static readonly GUARD_MIN_TO_BLOCK = 25;
 
   constructor(scene: Phaser.Scene, x: number, y: number, config: FighterConfig) {
     this.sprite = scene.physics.add.sprite(x, y, `${config.spriteKey}-idle`);
@@ -88,15 +132,10 @@ export class Fighter {
     this.sprite.on(
       Phaser.Animations.Events.ANIMATION_COMPLETE,
       (anim: Phaser.Animations.Animation) => {
-        if (
-          anim.key.endsWith("-attack1") ||
-          anim.key.endsWith("-attack2") ||
-          anim.key.endsWith("-lowkick") ||
-          anim.key.endsWith("-heavy") ||
-          anim.key.endsWith("-combo") ||
-          anim.key.endsWith("-downsmash")
-        ) {
-          if (anim.key.endsWith("-attack1")) {
+        const ended = (s: FighterStateName) => anim.key === `${this.spriteKey}-${s}`;
+
+        if (ATTACK_STATES.some(ended)) {
+          if (ended("attack1")) {
             this.lastPunchEndedAt = performance.now();
           }
           if (!this.attackHasLanded) {
@@ -104,31 +143,14 @@ export class Fighter {
           }
           this.isAttacking = false;
           this.attackHasLanded = false;
-          if (
-            this.state === "attack1" ||
-            this.state === "attack2" ||
-            this.state === "lowkick" ||
-            this.state === "heavy" ||
-            this.state === "combo" ||
-            this.state === "downsmash"
-          ) {
-            this.state = "idle";
-            this.playAnim("idle");
+          if (ATTACK_STATES.includes(this.state)) {
+            this.toIdle();
           }
         }
-        if (anim.key.endsWith("-hit") && this.state === "hit") {
-          this.state = "idle";
-          this.playAnim("idle");
+        for (const s of SLIDE_STATES) {
+          if (ended(s) && this.state === s) this.toIdle();
         }
-        if (anim.key.endsWith("-knockdown") && this.state === "knockdown") {
-          this.state = "idle";
-          this.playAnim("idle");
-        }
-        if (anim.key.endsWith("-dodge") && this.state === "dodge") {
-          this.state = "idle";
-          this.playAnim("idle");
-        }
-        if (anim.key.endsWith("-death") || anim.key.endsWith("-victory")) {
+        if (ended("death") || ended("victory")) {
           this.sprite.anims.pause();
         }
       },
@@ -151,6 +173,20 @@ export class Fighter {
     return this.state !== "death";
   }
 
+  /** True while an attack animation is playing (used by the CPU to react). */
+  get attacking(): boolean {
+    return this.isAttacking;
+  }
+
+  /** True while a low kick is playing; standing block can't stop it. */
+  get attackIsLow(): boolean {
+    return this.isAttacking && this.currentAttackLow;
+  }
+
+  canDodge(): boolean {
+    return performance.now() - this.lastDodgeAt >= Fighter.DODGE_COOLDOWN_MS;
+  }
+
   enterVictory() {
     if (this.state === "death" || this.state === "victory") return;
     this.state = "victory";
@@ -166,19 +202,12 @@ export class Fighter {
    * authoritative state. Does NOT advance the state machine — caller is
    * responsible for not calling update() on this fighter.
    */
-  applyRemoteState(snap: {
-    x: number;
-    y: number;
-    facing: 0 | 1;
-    state: string;
-    anim: string;
-    frame: number;
-    hp: number;
-  }) {
+  applyRemoteState(snap: FighterSnapshot) {
     this.sprite.setPosition(snap.x, snap.y);
     this.facing = snap.facing === 1 ? "left" : "right";
     this.sprite.setFlipX(this.facing === "left");
     this.hp = snap.hp;
+    if (snap.guard !== undefined) this.guard = snap.guard;
     this.state = snap.state as FighterStateName;
 
     if (snap.anim && this.sprite.anims.currentAnim?.key !== snap.anim) {
@@ -199,10 +228,13 @@ export class Fighter {
     body.enable = false;
   }
 
-  update() {
+  /** @param deltaMs time since the last frame, so behaviour is the same at 60 Hz and 120 Hz. */
+  update(deltaMs: number = MS_PER_60TH) {
     if (this.state === "death" || this.state === "victory") return;
 
     const body = this.sprite.body as Phaser.Physics.Arcade.Body;
+
+    this.regenGuard(deltaMs);
 
     const onFloor = body.onFloor();
     if (onFloor && !this.wasOnFloor) {
@@ -222,13 +254,10 @@ export class Fighter {
       this.facing = this.opponent.sprite.x < this.sprite.x ? "left" : "right";
     }
 
-    if (
-      this.state === "hit" ||
-      this.state === "knockdown" ||
-      this.state === "dodge"
-    ) {
+    if (SLIDE_STATES.includes(this.state)) {
       // Knockback / dodge velocity decays naturally rather than being zeroed
-      const decayed = body.velocity.x * 0.9;
+      const decay = Math.pow(KNOCKBACK_DECAY_PER_60TH, deltaMs / MS_PER_60TH);
+      const decayed = body.velocity.x * decay;
       body.setVelocityX(Math.abs(decayed) < 5 ? 0 : decayed);
       this.applyFacing();
       return;
@@ -249,17 +278,14 @@ export class Fighter {
     }
 
     // Dodge — edge-triggered, top priority among inputs (cancels into roll)
-    if (
-      this.input.dodgeJustPressed &&
-      body.onFloor() &&
-      performance.now() - this.lastDodgeAt >= Fighter.DODGE_COOLDOWN_MS
-    ) {
+    if (this.input.dodgeJustPressed && body.onFloor() && this.canDodge()) {
       this.startDodge();
       return;
     }
 
-    // Block — held key, fully locks the fighter; takeHit applies reduced damage
-    if (this.input.blockDown && body.onFloor()) {
+    // Block — held key, locks the fighter while it has guard left
+    const canBlock = this.state === "block" || this.guard >= Fighter.GUARD_MIN_TO_BLOCK;
+    if (this.input.blockDown && body.onFloor() && canBlock) {
       body.setVelocityX(0);
       this.transitionTo("block");
       this.applyFacing();
@@ -297,7 +323,7 @@ export class Fighter {
         return;
       }
     } else if (this.input.attack1JustPressed) {
-      // Airborne + Punch = DownSmash (slams downward)
+      // Airborne + Punch = DownSmash (aerial spin)
       this.startDownSmash();
       return;
     }
@@ -336,44 +362,43 @@ export class Fighter {
     this.applyFacing();
   }
 
-  takeHit(damage: number) {
+  takeHit(damage: number, low = false) {
     if (this.state === "death") return;
 
-    // Dodging is fully invulnerable
-    if (this.state === "dodge") return;
+    // Only the start of a roll avoids hits; the tail end can be punished.
+    if (
+      this.state === "dodge" &&
+      performance.now() - this.lastDodgeAt < Fighter.DODGE_INVULN_MS
+    ) {
+      return;
+    }
 
-    // Blocking absorbs almost all damage and the fighter stays locked
-    // in block state — no anim interrupt, no knockback.
-    if (this.state === "block") {
-      this.hp = Math.max(0, this.hp - 1);
-      this.playSfx("sfx-block", 0.5);
+    // Standing block stops high and mid attacks but not low kicks. Each
+    // blocked hit lets a little damage through and wears the guard down.
+    if (this.state === "block" && !low) {
+      this.lastBlockedAt = performance.now();
+      this.guard -= damage * Fighter.GUARD_COST_PER_DAMAGE;
+      this.hp = Math.max(0, this.hp - Math.ceil(damage * Fighter.CHIP_FRACTION));
+      if (this.hp <= 0) {
+        this.die();
+      } else if (this.guard <= 0) {
+        this.guard = 0;
+        this.guardBreak();
+      } else {
+        this.playSfx("sfx-block", 0.5);
+      }
       return;
     }
 
     this.hp -= damage;
     const body = this.sprite.body as Phaser.Physics.Arcade.Body;
 
-    // Push away from attacker (or if no opponent context, away from facing)
-    const knockbackDir =
-      this.opponent && this.opponent.sprite.x < this.sprite.x ? 1 : -1;
-
     if (this.hp <= 0) {
-      this.hp = 0;
-      this.state = "death";
-      this.isAttacking = false;
-      body.setVelocityX(0); // corpse does not slide
-      this.sprite.play(`${this.spriteKey}-death`);
-      this.playSfx("sfx-ko", 0.9);
-      // The killing blow happens on the attacker's frame; gameOver will
-      // halt fighter.update() next frame, so trigger victory on the
-      // survivor right now while we still have the chance.
-      if (this.opponent && this.opponent.isAlive()) {
-        this.opponent.enterVictory();
-      }
+      this.die();
     } else if (damage >= 20) {
       this.state = "knockdown";
       this.isAttacking = false;
-      body.setVelocityX(knockbackDir * 350);
+      body.setVelocityX(this.knockbackDir() * 350);
       this.sprite.play(`${this.spriteKey}-knockdown`);
       this.playSfx("sfx-hit-heavy", 0.8);
       // Body-hits-floor thud follows the impact; delay matches mid-anim.
@@ -381,7 +406,7 @@ export class Fighter {
     } else {
       this.state = "hit";
       this.isAttacking = false;
-      body.setVelocityX(knockbackDir * 200);
+      body.setVelocityX(this.knockbackDir() * 200);
       this.sprite.play(`${this.spriteKey}-hit`);
       this.playSfx("sfx-hit-light", 0.7);
     }
@@ -391,6 +416,43 @@ export class Fighter {
     const w = 70;
     const h = 140;
     return new Phaser.Geom.Rectangle(this.sprite.x - w / 2, this.sprite.y - 80, w, h);
+  }
+
+  /** Push away from the attacker. */
+  private knockbackDir(): 1 | -1 {
+    return this.opponent && this.opponent.sprite.x < this.sprite.x ? 1 : -1;
+  }
+
+  private die() {
+    const body = this.sprite.body as Phaser.Physics.Arcade.Body;
+    this.hp = 0;
+    this.state = "death";
+    this.isAttacking = false;
+    body.setVelocityX(0); // corpse does not slide
+    this.sprite.play(`${this.spriteKey}-death`);
+    this.playSfx("sfx-ko", 0.9);
+    // The killing blow happens on the attacker's frame; gameOver will
+    // halt fighter.update() next frame, so trigger victory on the
+    // survivor right now while we still have the chance.
+    if (this.opponent && this.opponent.isAlive()) {
+      this.opponent.enterVictory();
+    }
+  }
+
+  /** Guard ran out: stagger, open to a punish. */
+  private guardBreak() {
+    const body = this.sprite.body as Phaser.Physics.Arcade.Body;
+    this.state = "guardbreak";
+    this.isAttacking = false;
+    body.setVelocityX(this.knockbackDir() * 150);
+    this.sprite.play(`${this.spriteKey}-guardbreak`);
+    this.playSfx("sfx-hit-heavy", 0.7);
+  }
+
+  private regenGuard(deltaMs: number) {
+    if (this.guard >= MAX_GUARD || this.state === "block") return;
+    if (performance.now() - this.lastBlockedAt < Fighter.GUARD_REGEN_DELAY_MS) return;
+    this.guard = Math.min(MAX_GUARD, this.guard + (Fighter.GUARD_REGEN_PER_SEC * deltaMs) / 1000);
   }
 
   private getAttackHitbox(): Phaser.Geom.Rectangle {
@@ -417,8 +479,13 @@ export class Fighter {
     const oppHurt = this.opponent.getHurtbox();
     if (Phaser.Geom.Intersects.RectangleToRectangle(myHit, oppHurt)) {
       this.attackHasLanded = true;
-      this.opponent.takeHit(this.currentAttackDamage);
+      this.opponent.takeHit(this.currentAttackDamage, this.currentAttackLow);
     }
+  }
+
+  private toIdle() {
+    this.state = "idle";
+    this.playAnim("idle");
   }
 
   private transitionTo(s: FighterStateName) {
@@ -436,60 +503,43 @@ export class Fighter {
     this.sprite.setFlipX(this.facing === "left");
   }
 
-  private startAttack(which: 1 | 2) {
+  private beginAttack(state: FighterStateName, damage: number, low = false) {
     this.isAttacking = true;
     this.attackHasLanded = false;
-    this.currentAttackDamage = this.attackDamage;
-    const key = which === 1 ? "attack1" : "attack2";
-    this.state = key;
-    this.sprite.play(`${this.spriteKey}-${key}`);
-    const body = this.sprite.body as Phaser.Physics.Arcade.Body;
-    body.setVelocityX(0);
+    this.currentAttackDamage = damage;
+    this.currentAttackLow = low;
+    this.state = state;
+    this.sprite.play(`${this.spriteKey}-${state}`);
+  }
+
+  private startAttack(which: 1 | 2) {
+    this.beginAttack(which === 1 ? "attack1" : "attack2", this.attackDamage);
+    (this.sprite.body as Phaser.Physics.Arcade.Body).setVelocityX(0);
   }
 
   private startLowKick() {
-    this.isAttacking = true;
-    this.attackHasLanded = false;
-    this.currentAttackDamage = this.attackDamage;
-    this.state = "lowkick";
-    this.sprite.play(`${this.spriteKey}-lowkick`);
-    const body = this.sprite.body as Phaser.Physics.Arcade.Body;
-    body.setVelocityX(0);
+    this.beginAttack("lowkick", this.attackDamage, true);
+    (this.sprite.body as Phaser.Physics.Arcade.Body).setVelocityX(0);
   }
 
   private startHeavy() {
-    this.isAttacking = true;
-    this.attackHasLanded = false;
-    this.currentAttackDamage = 25;
-    this.state = "heavy";
-    this.sprite.play(`${this.spriteKey}-heavy`);
-    const body = this.sprite.body as Phaser.Physics.Arcade.Body;
-    body.setVelocityX(0);
+    this.beginAttack("heavy", 25);
+    (this.sprite.body as Phaser.Physics.Arcade.Body).setVelocityX(0);
   }
 
   private startDownSmash() {
-    this.isAttacking = true;
-    this.attackHasLanded = false;
-    this.currentAttackDamage = 20;
-    this.state = "downsmash";
-    this.sprite.play(`${this.spriteKey}-downsmash`);
-    const body = this.sprite.body as Phaser.Physics.Arcade.Body;
+    this.beginAttack("downsmash", 20);
     // The anim is a leap-into-aerial-spin (NOT a downward slam, despite
     // the name). Give an upward impulse so the spin frames play at
     // altitude; gravity brings the fighter back down to land naturally.
-    body.setVelocityY(-300);
+    (this.sprite.body as Phaser.Physics.Arcade.Body).setVelocityY(-300);
     this.playSfx("sfx-spin-attack", 0.7);
   }
 
   private startCombo() {
-    this.isAttacking = true;
-    this.attackHasLanded = false;
-    this.currentAttackDamage = 20;
+    this.beginAttack("combo", 20);
     this.lastPunchEndedAt = 0; // can't combo from a combo
-    this.state = "combo";
-    this.sprite.play(`${this.spriteKey}-combo`);
-    const body = this.sprite.body as Phaser.Physics.Arcade.Body;
-    body.setVelocityX(0);
+    (this.sprite.body as Phaser.Physics.Arcade.Body).setVelocityX(0);
   }
 
   private startDodge() {

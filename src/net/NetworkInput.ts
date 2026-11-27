@@ -1,12 +1,33 @@
 import type { FighterInput } from "../input/FighterInput";
 import type { InputMsg } from "./Protocol";
 
+type EdgeKey = "jump" | "attack1" | "attack2" | "heavy" | "dodge";
+
+const EDGE_FIELDS: Record<EdgeKey, keyof InputMsg> = {
+  jump: "jumpDown",
+  attack1: "attack1Down",
+  attack2: "attack2Down",
+  heavy: "heavyDown",
+  dodge: "dodgeDown",
+};
+
+const EDGE_KEYS = Object.keys(EDGE_FIELDS) as EdgeKey[];
+
+const noEdges = (): Record<EdgeKey, boolean> => ({
+  jump: false,
+  attack1: false,
+  attack2: false,
+  heavy: false,
+  dodge: false,
+});
+
 /**
  * FighterInput driven by remote input messages.
  *
  * The wire format only carries "is this key currently down" booleans (see
- * `InputMsg`). The host derives edge-triggered events (JustPressed) by
- * comparing the latest message to the previous frame's state.
+ * `InputMsg`). Presses are detected per message, not per frame, and held
+ * until the next update(). A quick tap whose press and release both arrive
+ * between two host frames still counts.
  */
 export class NetworkInput implements FighterInput {
   leftDown = false;
@@ -20,50 +41,30 @@ export class NetworkInput implements FighterInput {
   dodgeJustPressed = false;
 
   private latest: InputMsg | null = null;
-  private prev = {
-    jump: false,
-    attack1: false,
-    attack2: false,
-    heavy: false,
-    dodge: false,
-  };
+  private lastHeld = noEdges();
+  private pressed = noEdges();
 
   applyMessage(msg: InputMsg) {
     this.latest = msg;
+    for (const k of EDGE_KEYS) {
+      const down = msg[EDGE_FIELDS[k]] === true;
+      if (down && !this.lastHeld[k]) this.pressed[k] = true;
+      this.lastHeld[k] = down;
+    }
   }
 
   update() {
-    // Reset edges (default false until update sees a fresh down-edge)
-    this.jumpJustPressed = false;
-    this.attack1JustPressed = false;
-    this.attack2JustPressed = false;
-    this.heavyJustPressed = false;
-    this.dodgeJustPressed = false;
-
     const m = this.latest;
-    if (!m) {
-      this.leftDown = false;
-      this.rightDown = false;
-      this.crouchDown = false;
-      this.blockDown = false;
-      return;
-    }
+    this.leftDown = !!m?.leftDown;
+    this.rightDown = !!m?.rightDown;
+    this.crouchDown = !!m?.crouchDown;
+    this.blockDown = !!m?.blockDown;
 
-    this.leftDown = m.leftDown;
-    this.rightDown = m.rightDown;
-    this.crouchDown = m.crouchDown;
-    this.blockDown = m.blockDown;
-
-    this.jumpJustPressed = m.jumpDown && !this.prev.jump;
-    this.attack1JustPressed = m.attack1Down && !this.prev.attack1;
-    this.attack2JustPressed = m.attack2Down && !this.prev.attack2;
-    this.heavyJustPressed = m.heavyDown && !this.prev.heavy;
-    this.dodgeJustPressed = m.dodgeDown && !this.prev.dodge;
-
-    this.prev.jump = m.jumpDown;
-    this.prev.attack1 = m.attack1Down;
-    this.prev.attack2 = m.attack2Down;
-    this.prev.heavy = m.heavyDown;
-    this.prev.dodge = m.dodgeDown;
+    this.jumpJustPressed = this.pressed.jump;
+    this.attack1JustPressed = this.pressed.attack1;
+    this.attack2JustPressed = this.pressed.attack2;
+    this.heavyJustPressed = this.pressed.heavy;
+    this.dodgeJustPressed = this.pressed.dodge;
+    this.pressed = noEdges();
   }
 }

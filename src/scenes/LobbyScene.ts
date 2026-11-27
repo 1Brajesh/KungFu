@@ -1,6 +1,11 @@
 import Phaser from "phaser";
 import { NetClient } from "../net/NetClient";
 import { generateRoomCode, isValidRoomCode } from "../net/Protocol";
+import { AI_DIFFICULTIES, type AIDifficulty } from "../ai/AIController";
+import { loadDifficulty, saveDifficulty } from "../settings";
+
+/** With 100 possible codes, this many random tries finds a free one unless nearly all are busy. */
+const MAX_CREATE_ATTEMPTS = 20;
 
 type LobbyView = "menu" | "creating" | "joining" | "waiting" | "error";
 
@@ -14,13 +19,14 @@ export class LobbyScene extends Phaser.Scene {
 
   private client: NetClient | null = null;
   private view: LobbyView = "menu";
+  private difficulty: AIDifficulty = "medium";
 
   constructor() {
     super("LobbyScene");
   }
 
   preload() {
-    this.load.audio("bgm-main", "/sounds/Bamboo%20Grove%20Duel.mp3");
+    // Music loads later, in GameScene, so the menu appears without waiting for it.
     const sfx = ["hit-light", "hit-heavy", "block", "dodge", "jump", "knockdown", "ko", "victory", "whiff", "footstep", "land", "crouch", "spin-attack"];
     for (const s of sfx) {
       this.load.audio(`sfx-${s}`, `/sounds/${s}.mp3`);
@@ -47,17 +53,26 @@ export class LobbyScene extends Phaser.Scene {
 
     this.menuGroup = this.add.group();
 
-    const localBtn = this.makeButton(cx, cy - 30, "Local 2P / vs CPU", () => {
-      this.scene.start("GameScene", { mode: "local" });
+    this.difficulty = loadDifficulty();
+
+    const localBtn = this.makeButton(cx, cy - 50, "Local 2P / vs CPU", () => {
+      this.scene.start("GameScene", { mode: "local", difficulty: this.difficulty });
     });
-    const createBtn = this.makeButton(cx, cy + 40, "Create Online Room", () => {
+    const difficultyBtn = this.makeButton(cx, cy + 5, this.difficultyLabel(), () => {
+      const i = AI_DIFFICULTIES.indexOf(this.difficulty);
+      this.difficulty = AI_DIFFICULTIES[(i + 1) % AI_DIFFICULTIES.length];
+      saveDifficulty(this.difficulty);
+      difficultyBtn.setText(this.difficultyLabel());
+    });
+    difficultyBtn.setFontSize(16);
+    const createBtn = this.makeButton(cx, cy + 75, "Create Online Room", () => {
       this.startCreate();
     });
-    const joinBtn = this.makeButton(cx, cy + 110, "Join Online Room", () => {
+    const joinBtn = this.makeButton(cx, cy + 145, "Join Online Room", () => {
       this.startJoin();
     });
 
-    this.menuGroup.addMultiple([localBtn, createBtn, joinBtn]);
+    this.menuGroup.addMultiple([localBtn, difficultyBtn, createBtn, joinBtn]);
 
     // Status / waiting elements (hidden until needed)
     this.statusText = this.add.text(cx, cy - 30, "", {
@@ -92,6 +107,11 @@ export class LobbyScene extends Phaser.Scene {
       // Don't auto-close client on shutdown when transitioning to GameScene —
       // it owns the client now. Only close on lobby cancel (handled separately).
     });
+  }
+
+  private difficultyLabel(): string {
+    const name = this.difficulty[0].toUpperCase() + this.difficulty.slice(1);
+    return `CPU: ${name}  (tap to change)`;
   }
 
   private makeButton(
@@ -138,17 +158,30 @@ export class LobbyScene extends Phaser.Scene {
     this.subText.setText("");
     this.hintText.setText("");
 
+    await this.tryCreate(token, 1);
+  }
+
+  /** Try a random code; if someone is already hosting it, try another. */
+  private async tryCreate(token: string, attempt: number) {
     const code = generateRoomCode();
     const client = new NetClient();
     this.client = client;
 
     this.wireClientEvents(client);
+    client.onRoomTaken = () => {
+      if (this.client !== client) return;
+      if (attempt >= MAX_CREATE_ATTEMPTS) {
+        this.showError("All rooms are busy. Try again soon.");
+        return;
+      }
+      void this.tryCreate(token, attempt + 1);
+    };
 
     try {
-      await client.connect(code, token);
+      await client.connect(code, { token, create: true });
       // After connect, the server will send 'joined' which sets the view to waiting
-    } catch (e) {
-      this.showError("Could not reach server. Try again.");
+    } catch {
+      if (this.client === client) this.showError("Could not reach server. Try again.");
     }
   }
 
@@ -173,7 +206,7 @@ export class LobbyScene extends Phaser.Scene {
 
     try {
       await client.connect(code);
-    } catch (e) {
+    } catch {
       this.showError("Could not reach server. Try again.");
     }
   }
@@ -199,6 +232,10 @@ export class LobbyScene extends Phaser.Scene {
       });
     };
     client.onPeerDisconnected = () => {
+      if (client.role === "guest") {
+        this.showError("The host left");
+        return;
+      }
       this.statusText.setText("Opponent disconnected");
       this.subText.setText("Waiting for someone to rejoin...");
     };
@@ -209,7 +246,7 @@ export class LobbyScene extends Phaser.Scene {
       this.showError(msg);
     };
     client.onClose = () => {
-      if (this.view !== "menu") {
+      if (this.view !== "menu" && this.view !== "error") {
         this.showError("Connection closed");
       }
     };

@@ -13,8 +13,17 @@ const RELAY_URL =
 
 export type ConnectionState = "idle" | "connecting" | "waiting" | "ready" | "closed";
 
+export interface ConnectOptions {
+  /** Host password, needed only when creating a room. */
+  token?: string;
+  /** Create a new room (host) instead of joining one (guest). */
+  create?: boolean;
+}
+
 export class NetClient {
   private ws: WebSocket | null = null;
+  /** Set when we close on purpose, so onClose only reports unexpected drops. */
+  private closedByUs = false;
   state: ConnectionState = "idle";
   role: Role | null = null;
   code: string | null = null;
@@ -25,20 +34,25 @@ export class NetClient {
   onPeerDisconnected?: () => void;
   onClose?: () => void;
   onError?: (message: string) => void;
+  /** The code picked for a new room is already in use. */
+  onRoomTaken?: () => void;
   onInput?: (msg: InputMsg) => void;
   onState?: (msg: StateMsg) => void;
 
-  connect(code: string, token?: string): Promise<void> {
+  connect(code: string, opts: ConnectOptions = {}): Promise<void> {
     this.code = code;
     this.state = "connecting";
-    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    const params = new URLSearchParams();
+    if (opts.create) params.set("create", "1");
+    if (opts.token) params.set("token", opts.token);
+    const qs = params.toString() ? `?${params}` : "";
     const url = `${RELAY_URL}/${encodeURIComponent(code)}${qs}`;
     return new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(url);
       this.ws = ws;
 
       const settleOpen = () => resolve();
-      const settleErr = (e: Event) => {
+      const settleErr = () => {
         this.state = "closed";
         reject(new Error("WebSocket failed to connect"));
         ws.removeEventListener("error", settleErr);
@@ -60,7 +74,7 @@ export class NetClient {
 
       ws.addEventListener("close", () => {
         this.state = "closed";
-        this.onClose?.();
+        if (!this.closedByUs) this.onClose?.();
       });
     });
   }
@@ -81,12 +95,20 @@ export class NetClient {
         this.onPeerDisconnected?.();
         break;
       case "room_full":
-        this.onError?.("Room is full");
         this.close();
+        this.onError?.("Room is full");
+        break;
+      case "no_room":
+        this.close();
+        this.onError?.("No room with that code");
+        break;
+      case "room_taken":
+        this.close();
+        this.onRoomTaken?.();
         break;
       case "auth_failed":
-        this.onError?.("Wrong host password");
         this.close();
+        this.onError?.("Wrong host password");
         break;
       case "error":
         this.onError?.((msg as { message: string }).message);
@@ -107,6 +129,7 @@ export class NetClient {
   }
 
   close() {
+    this.closedByUs = true;
     this.ws?.close();
     this.ws = null;
     this.state = "closed";

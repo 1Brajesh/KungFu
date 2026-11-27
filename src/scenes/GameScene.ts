@@ -1,8 +1,9 @@
 import Phaser from "phaser";
 import { KeyboardInput, WASD_BINDINGS, ARROW_BINDINGS } from "../input/KeyboardInput";
 import type { FighterInput } from "../input/FighterInput";
-import { Fighter, FighterConfig } from "../entities/Fighter";
-import { AIController } from "../ai/AIController";
+import { Fighter, FighterConfig, MAX_GUARD } from "../entities/Fighter";
+import { AIController, type AIDifficulty } from "../ai/AIController";
+import { loadDifficulty } from "../settings";
 import { NetworkInput } from "../net/NetworkInput";
 import { TouchInput, isTouchDevice } from "../input/TouchInput";
 import { mountTouchOverlay } from "../input/TouchOverlay";
@@ -15,6 +16,16 @@ const WORLD_H = 540;
 const GROUND_Y = 500;
 const FRAME_W = 256;
 const FRAME_H = 256;
+const HP_BAR_W = 356;
+
+/** Network messages go out at most this often, so 120 Hz screens don't double the traffic. */
+const NET_SEND_INTERVAL_MS = 15;
+/** The guest resends unchanged input this often, so a lost message can't leave a key stuck. */
+const INPUT_HEARTBEAT_MS = 100;
+
+const MUSIC_KEY = "bgm-main";
+// AAC is a third of the MP3's size; the MP3 is the fallback for browsers without it.
+const MUSIC_URLS = ["/sounds/bamboo-grove-duel.m4a", "/sounds/Bamboo%20Grove%20Duel.mp3"];
 
 interface SheetSpec {
   anim: string;
@@ -42,6 +53,7 @@ const FIGHTER_SHEETS: SheetSpec[] = [
   { anim: "death",     file: "Death",     frames: 15, frameRate: 12, repeat: 0 },
   { anim: "victory",   file: "Victory",   frames: 16, frameRate: 10, repeat: 0 },
   { anim: "knockdown", file: "Knockdown", frames: 16, frameRate: 14, repeat: 0 },
+  { anim: "guardbreak", file: "BlockBreak", frames: 16, frameRate: 18, repeat: 0 },
   { anim: "crouch",    file: "Crouch",    frames: 16, frameRate: 18, repeat: 0 },
   { anim: "lowkick",   file: "LowKick",   frames: 16, frameRate: 22, repeat: 0 },
   { anim: "block",     file: "Block",     frames: 16, frameRate: 18, repeat: 0 },
@@ -59,6 +71,7 @@ export interface GameSceneData {
   mode: GameMode;
   role?: OnlineRole;
   client?: NetClient;
+  difficulty?: AIDifficulty;
 }
 
 export class GameScene extends Phaser.Scene {
@@ -68,15 +81,22 @@ export class GameScene extends Phaser.Scene {
   private p2Input!: FighterInput;
   private p1HpBar!: Phaser.GameObjects.Rectangle;
   private p2HpBar!: Phaser.GameObjects.Rectangle;
+  private p1GuardBar!: Phaser.GameObjects.Rectangle;
+  private p2GuardBar!: Phaser.GameObjects.Rectangle;
   private p2ModeLabel!: Phaser.GameObjects.Text;
   private p2Mode: P2Mode = "cpu";
+  private difficulty: AIDifficulty = "medium";
   private gameOver = false;
+  private background = BACKGROUNDS[0];
 
   // Mode + online state
   private mode: GameMode = "local";
   private role: OnlineRole | null = null;
   private client: NetClient | null = null;
   private guestKeyboard: KeyboardInput | null = null;
+  private lastStateSentAt = 0;
+  private lastInputSentAt = 0;
+  private lastInputSent = "";
 
   // Touch input (only set on touch devices)
   private touchInput: TouchInput | null = null;
@@ -94,6 +114,11 @@ export class GameScene extends Phaser.Scene {
     this.role = data?.role ?? null;
     this.client = data?.client ?? null;
     this.guestKeyboard = null;
+    this.difficulty = data?.difficulty ?? loadDifficulty();
+    this.lastStateSentAt = 0;
+    this.lastInputSentAt = 0;
+    this.lastInputSent = "";
+    this.background = BACKGROUNDS[Math.floor(Math.random() * BACKGROUNDS.length)];
   }
 
   preload() {
@@ -104,8 +129,10 @@ export class GameScene extends Phaser.Scene {
         frameHeight: FRAME_H,
       });
     }
-    for (const bg of BACKGROUNDS) {
-      this.load.image(`bg-${bg}`, `/sprites/background/${bg}.png`);
+    // Only the background this match uses; others load if a later match picks them.
+    const bgKey = `bg-${this.background}`;
+    if (!this.textures.exists(bgKey)) {
+      this.load.image(bgKey, `/sprites/background/${this.background}.jpg`);
     }
   }
 
@@ -114,18 +141,10 @@ export class GameScene extends Phaser.Scene {
 
     this.physics.world.setBounds(0, 0, WORLD_W, GROUND_Y);
 
-    const bgKey = `bg-${BACKGROUNDS[Math.floor(Math.random() * BACKGROUNDS.length)]}`;
-    this.add.image(WORLD_W / 2, WORLD_H / 2, bgKey).setDisplaySize(WORLD_W, WORLD_H);
+    this.add.image(WORLD_W / 2, WORLD_H / 2, `bg-${this.background}`)
+      .setDisplaySize(WORLD_W, WORLD_H);
 
-    if (this.cache.audio.has("bgm-main")) {
-      const playing = this.sound.getAll("bgm-main").find((s) => s.isPlaying);
-      if (playing) {
-        this.bgm = playing;
-      } else {
-        this.bgm = this.sound.add("bgm-main", { loop: true, volume: 0.3 });
-        this.bgm.play();
-      }
-    }
+    this.startMusic();
 
     const groundHeight = WORLD_H - GROUND_Y;
     this.add.rectangle(WORLD_W / 2, GROUND_Y + groundHeight / 2, WORLD_W, groundHeight, 0x2b1d10);
@@ -179,6 +198,27 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
+  /** Play the music, loading it first if needed so the fight doesn't wait on it. */
+  private startMusic() {
+    const play = () => {
+      const playing = this.sound.getAll(MUSIC_KEY).find((s) => s.isPlaying);
+      if (playing) {
+        this.bgm = playing;
+      } else {
+        this.bgm = this.sound.add(MUSIC_KEY, { loop: true, volume: 0.3 });
+        this.bgm.play();
+      }
+    };
+    if (this.cache.audio.has(MUSIC_KEY)) {
+      play();
+      return;
+    }
+    // Listeners are dropped if the scene shuts down before the file arrives.
+    this.load.audio(MUSIC_KEY, MUSIC_URLS);
+    this.load.once(`filecomplete-audio-${MUSIC_KEY}`, play);
+    this.load.start();
+  }
+
   private setupInputsForMode() {
     const localPlayerInput = (): FighterInput => {
       const keyboard = new KeyboardInput(this, WASD_BINDINGS);
@@ -190,7 +230,7 @@ export class GameScene extends Phaser.Scene {
     if (this.mode === "local") {
       this.p1Input = localPlayerInput();
       this.p1.setInput(this.p1Input);
-      this.p2Input = new AIController(this.p2, this.p1, "medium");
+      this.p2Input = new AIController(this.p2, this.p1, this.difficulty);
       this.p2.setInput(this.p2Input);
       return;
     }
@@ -230,17 +270,22 @@ export class GameScene extends Phaser.Scene {
       .setStrokeStyle(2, 0xffffff);
     this.p1HpBar = this.add.rectangle(42, 36, barW - 4, barH - 4, 0xb22222)
       .setOrigin(0, 0.5);
+    this.add.rectangle(40, 52, barW, 6, 0x000000).setOrigin(0, 0.5);
+    this.p1GuardBar = this.add.rectangle(42, 52, HP_BAR_W, 4, 0xd4a017).setOrigin(0, 0.5);
     const p1Label = this.mode === "online"
       ? (this.role === "host" ? "P1 [YOU - HOST]" : "P1 [HOST]")
       : "P1 [HUMAN]";
-    this.add.text(40, 56, p1Label, { fontSize: "14px", color: "#ffffff" }).setOrigin(0, 0);
+    this.add.text(40, 60, p1Label, { fontSize: "14px", color: "#ffffff" }).setOrigin(0, 0);
 
     this.add.rectangle(WORLD_W - 40, 36, barW, barH, 0x000000)
       .setOrigin(1, 0.5)
       .setStrokeStyle(2, 0xffffff);
     this.p2HpBar = this.add.rectangle(WORLD_W - 42, 36, barW - 4, barH - 4, 0xb22222)
       .setOrigin(1, 0.5);
-    this.p2ModeLabel = this.add.text(WORLD_W - 40, 56, "", {
+    this.add.rectangle(WORLD_W - 40, 52, barW, 6, 0x000000).setOrigin(1, 0.5);
+    this.p2GuardBar = this.add.rectangle(WORLD_W - 42, 52, HP_BAR_W, 4, 0xd4a017)
+      .setOrigin(1, 0.5);
+    this.p2ModeLabel = this.add.text(WORLD_W - 40, 60, "", {
       fontSize: "14px",
       color: "#ffffff",
     }).setOrigin(1, 0);
@@ -268,7 +313,7 @@ export class GameScene extends Phaser.Scene {
       this.p2Input = new KeyboardInput(this, ARROW_BINDINGS);
       this.p2Mode = "human";
     } else {
-      this.p2Input = new AIController(this.p2, this.p1, "medium");
+      this.p2Input = new AIController(this.p2, this.p1, this.difficulty);
       this.p2Mode = "cpu";
     }
     this.p2.setInput(this.p2Input);
@@ -279,7 +324,9 @@ export class GameScene extends Phaser.Scene {
     if (this.mode === "online") {
       this.p2ModeLabel.setText(this.role === "guest" ? "P2 [YOU - GUEST]" : "P2 [GUEST]");
     } else {
-      this.p2ModeLabel.setText(this.p2Mode === "cpu" ? "P2 [CPU]" : "P2 [HUMAN]");
+      this.p2ModeLabel.setText(
+        this.p2Mode === "cpu" ? `P2 [CPU - ${this.difficulty.toUpperCase()}]` : "P2 [HUMAN]",
+      );
     }
   }
 
@@ -296,8 +343,9 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  update() {
+  update(_time: number, delta: number) {
     if (this.gameOver) return;
+    const now = performance.now();
 
     if (this.mode === "online" && this.role === "guest") {
       // Guest: capture local input (keyboard + touch), forward to host,
@@ -320,7 +368,13 @@ export class GameScene extends Phaser.Scene {
           heavyDown: !!(kb?.heavy.isDown || ti?.heavyHeld),
           dodgeDown: !!(kb?.dodge.isDown || ti?.dodgeHeld),
         };
-        this.client.send(msg);
+        // Send when a key changes, plus a heartbeat in case a message is lost.
+        const packed = JSON.stringify(msg);
+        if (packed !== this.lastInputSent || now - this.lastInputSentAt >= INPUT_HEARTBEAT_MS) {
+          this.client.send(msg);
+          this.lastInputSent = packed;
+          this.lastInputSentAt = now;
+        }
       }
       this.refreshHud();
       return;
@@ -329,12 +383,14 @@ export class GameScene extends Phaser.Scene {
     // local + online host: simulate
     this.p1Input.update();
     this.p2Input.update();
-    this.p1.update();
-    this.p2.update();
+    this.p1.update(delta);
+    this.p2.update(delta);
     this.refreshHud();
     this.checkVictory();
 
-    if (this.mode === "online" && this.role === "host" && this.client) {
+    const sendDue = now - this.lastStateSentAt >= NET_SEND_INTERVAL_MS || this.gameOver;
+    if (this.mode === "online" && this.role === "host" && this.client && sendDue) {
+      this.lastStateSentAt = now;
       this.client.send({
         type: "state",
         p1: this.snapshotFighter(this.p1),
@@ -355,6 +411,7 @@ export class GameScene extends Phaser.Scene {
       anim: anim?.key ?? "",
       frame: frame?.index ?? 1,
       hp: f.hp,
+      guard: Math.round(f.guard),
     };
   }
 
@@ -370,9 +427,10 @@ export class GameScene extends Phaser.Scene {
   }
 
   private refreshHud() {
-    const maxW = 356;
-    this.p1HpBar.width = Math.max(0, maxW * (this.p1.hp / this.p1.maxHp));
-    this.p2HpBar.width = Math.max(0, maxW * (this.p2.hp / this.p2.maxHp));
+    this.p1HpBar.width = Math.max(0, HP_BAR_W * (this.p1.hp / this.p1.maxHp));
+    this.p2HpBar.width = Math.max(0, HP_BAR_W * (this.p2.hp / this.p2.maxHp));
+    this.p1GuardBar.width = Math.max(0, HP_BAR_W * (this.p1.guard / MAX_GUARD));
+    this.p2GuardBar.width = Math.max(0, HP_BAR_W * (this.p2.guard / MAX_GUARD));
   }
 
   private checkVictory() {
@@ -404,7 +462,7 @@ export class GameScene extends Phaser.Scene {
     if (this.mode === "online") {
       this.returnToLobby();
     } else {
-      this.scene.restart({ mode: "local" });
+      this.scene.restart({ mode: "local", difficulty: this.difficulty });
     }
   }
 
