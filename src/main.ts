@@ -1,6 +1,7 @@
 import Phaser from "phaser";
 import { LobbyScene } from "./scenes/LobbyScene";
 import { GameScene } from "./scenes/GameScene";
+import { loadMuted, saveMuted } from "./settings";
 
 const game = new Phaser.Game({
   type: Phaser.AUTO,
@@ -64,10 +65,10 @@ document.body.appendChild(muteBtn);
 const applyMute = (muted: boolean) => {
   game.sound.mute = muted;
   muteBtn.classList.toggle("muted", muted);
-  localStorage.setItem("kungfu-mute", muted ? "1" : "0");
+  saveMuted(muted);
 };
 
-applyMute(localStorage.getItem("kungfu-mute") === "1");
+applyMute(loadMuted());
 muteBtn.addEventListener("click", () => applyMute(!game.sound.mute));
 
 lobbyBtn.addEventListener("click", () => {

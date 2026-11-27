@@ -72,6 +72,8 @@ export class Fighter {
   guard = MAX_GUARD;
   facing: "left" | "right";
   state: FighterStateName = "idle";
+  /** Called for every sound this fighter plays; the online host forwards them to the guest. */
+  onSfx?: (key: string, volume: number) => void;
 
   private input?: FighterInput;
   private opponent?: Fighter;
@@ -554,6 +556,7 @@ export class Fighter {
   }
 
   private playSfx(key: string, volume = 0.7) {
+    this.onSfx?.(key, volume);
     const scene = this.sprite.scene;
     if (scene.cache.audio.has(key)) {
       scene.sound.play(key, { volume });

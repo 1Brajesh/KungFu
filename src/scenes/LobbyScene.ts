@@ -2,7 +2,7 @@ import Phaser from "phaser";
 import { NetClient } from "../net/NetClient";
 import { generateRoomCode, isValidRoomCode } from "../net/Protocol";
 import { AI_DIFFICULTIES, type AIDifficulty } from "../ai/AIController";
-import { loadDifficulty, saveDifficulty } from "../settings";
+import { clearHostToken, loadDifficulty, loadHostToken, saveDifficulty, saveHostToken } from "../settings";
 
 /** With 100 possible codes, this many random tries finds a free one unless nearly all are busy. */
 const MAX_CREATE_ATTEMPTS = 20;
@@ -145,11 +145,11 @@ export class LobbyScene extends Phaser.Scene {
   }
 
   private async startCreate() {
-    let token = localStorage.getItem("kungfu-host-token") ?? "";
+    let token = loadHostToken();
     if (!token) {
       token = window.prompt("Host password:")?.trim() ?? "";
       if (!token) return;
-      localStorage.setItem("kungfu-host-token", token);
+      saveHostToken(token);
     }
 
     this.setView("creating");
@@ -241,7 +241,7 @@ export class LobbyScene extends Phaser.Scene {
     };
     client.onError = (msg) => {
       if (msg === "Wrong host password") {
-        localStorage.removeItem("kungfu-host-token");
+        clearHostToken();
       }
       this.showError(msg);
     };

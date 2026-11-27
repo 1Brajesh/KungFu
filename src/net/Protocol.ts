@@ -72,14 +72,25 @@ export interface FighterSnap {
   guard: number;
 }
 
+/** A sound the host played: [audio key, volume]. */
+export type SfxEvent = [string, number];
+
 export interface StateMsg {
   type: "state";
   p1: FighterSnap;
   p2: FighterSnap;
   gameOver: boolean;
+  /** Sounds played since the last snapshot, so the guest hears the fight too. Omitted when none. */
+  sfx?: SfxEvent[];
 }
 
-export type GameMsg = InputMsg | StateMsg;
+// Host -> Guest, once at the start of a match: match settings both sides must share.
+export interface SetupMsg {
+  type: "setup";
+  background: string;
+}
+
+export type GameMsg = InputMsg | StateMsg | SetupMsg;
 export type AnyMsg = ServerMsg | GameMsg;
 
 export const ROOM_CODE_CHARS = "0123456789";

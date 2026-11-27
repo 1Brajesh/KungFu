@@ -4,6 +4,7 @@ import type {
   InputMsg,
   Role,
   ServerMsg,
+  SetupMsg,
   StateMsg,
 } from "./Protocol";
 
@@ -38,6 +39,9 @@ export class NetClient {
   onRoomTaken?: () => void;
   onInput?: (msg: InputMsg) => void;
   onState?: (msg: StateMsg) => void;
+  onSetup?: (msg: SetupMsg) => void;
+  /** Kept because the host's setup can arrive before the guest's game scene is listening. */
+  setup: SetupMsg | null = null;
 
   connect(code: string, opts: ConnectOptions = {}): Promise<void> {
     this.code = code;
@@ -118,6 +122,10 @@ export class NetClient {
         break;
       case "state":
         this.onState?.(msg);
+        break;
+      case "setup":
+        this.setup = msg;
+        this.onSetup?.(msg);
         break;
     }
   }

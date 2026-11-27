@@ -9,7 +9,7 @@ import { TouchInput, isTouchDevice } from "../input/TouchInput";
 import { mountTouchOverlay } from "../input/TouchOverlay";
 import { CombinedInput } from "../input/CombinedInput";
 import type { NetClient } from "../net/NetClient";
-import type { FighterSnap, InputMsg, StateMsg } from "../net/Protocol";
+import type { FighterSnap, InputMsg, SetupMsg, SfxEvent, StateMsg } from "../net/Protocol";
 
 const WORLD_W = 960;
 const WORLD_H = 540;
@@ -87,7 +87,11 @@ export class GameScene extends Phaser.Scene {
   private p2Mode: P2Mode = "cpu";
   private difficulty: AIDifficulty = "medium";
   private gameOver = false;
-  private background = BACKGROUNDS[0];
+  /** Null on an online guest until the host says which background this match uses. */
+  private background: string | null = BACKGROUNDS[0];
+  private bgImage: Phaser.GameObjects.Image | null = null;
+  /** Host only: sounds played since the last snapshot went out. */
+  private pendingSfx: SfxEvent[] = [];
 
   // Mode + online state
   private mode: GameMode = "local";
@@ -118,7 +122,13 @@ export class GameScene extends Phaser.Scene {
     this.lastStateSentAt = 0;
     this.lastInputSentAt = 0;
     this.lastInputSent = "";
-    this.background = BACKGROUNDS[Math.floor(Math.random() * BACKGROUNDS.length)];
+    this.pendingSfx = [];
+    this.bgImage = null;
+    // Online, the host picks and tells the guest, so both see the same scene.
+    this.background = this.mode === "online" && this.role === "guest"
+      ? this.client?.setup?.background ?? null
+      : BACKGROUNDS[Math.floor(Math.random() * BACKGROUNDS.length)];
+    if (this.background && !BACKGROUNDS.includes(this.background)) this.background = null;
   }
 
   preload() {
@@ -130,9 +140,8 @@ export class GameScene extends Phaser.Scene {
       });
     }
     // Only the background this match uses; others load if a later match picks them.
-    const bgKey = `bg-${this.background}`;
-    if (!this.textures.exists(bgKey)) {
-      this.load.image(bgKey, `/sprites/background/${this.background}.jpg`);
+    if (this.background && !this.textures.exists(`bg-${this.background}`)) {
+      this.load.image(`bg-${this.background}`, `/sprites/background/${this.background}.jpg`);
     }
   }
 
@@ -141,8 +150,7 @@ export class GameScene extends Phaser.Scene {
 
     this.physics.world.setBounds(0, 0, WORLD_W, GROUND_Y);
 
-    this.add.image(WORLD_W / 2, WORLD_H / 2, `bg-${this.background}`)
-      .setDisplaySize(WORLD_W, WORLD_H);
+    if (this.background) this.showBackground(this.background);
 
     this.startMusic();
 
@@ -195,7 +203,41 @@ export class GameScene extends Phaser.Scene {
     if (this.mode === "online" && this.client) {
       this.client.onPeerDisconnected = () => this.handlePeerDisconnect();
       this.client.onClose = () => this.handlePeerDisconnect();
+      if (this.role === "host" && this.background) {
+        this.client.send({ type: "setup", background: this.background });
+        const forward = (key: string, volume: number) => this.pendingSfx.push([key, volume]);
+        this.p1.onSfx = forward;
+        this.p2.onSfx = forward;
+      } else if (this.role === "guest") {
+        this.client.onSetup = (msg: SetupMsg) => this.applySetup(msg);
+      }
     }
+  }
+
+  /** Draw the background behind everything, loading it first if needed. */
+  private showBackground(name: string) {
+    const key = `bg-${name}`;
+    const place = () => {
+      this.bgImage?.destroy();
+      this.bgImage = this.add.image(WORLD_W / 2, WORLD_H / 2, key)
+        .setDisplaySize(WORLD_W, WORLD_H)
+        .setDepth(-1);
+    };
+    if (this.textures.exists(key)) {
+      place();
+      return;
+    }
+    // Listeners are dropped if the scene shuts down before the file arrives.
+    this.load.image(key, `/sprites/background/${name}.jpg`);
+    this.load.once(`filecomplete-image-${key}`, place);
+    this.load.start();
+  }
+
+  /** Guest: the host's match settings arrived after this scene started. */
+  private applySetup(msg: SetupMsg) {
+    if (!BACKGROUNDS.includes(msg.background) || msg.background === this.background) return;
+    this.background = msg.background;
+    this.showBackground(msg.background);
   }
 
   /** Play the music, loading it first if needed so the fight doesn't wait on it. */
@@ -391,12 +433,17 @@ export class GameScene extends Phaser.Scene {
     const sendDue = now - this.lastStateSentAt >= NET_SEND_INTERVAL_MS || this.gameOver;
     if (this.mode === "online" && this.role === "host" && this.client && sendDue) {
       this.lastStateSentAt = now;
-      this.client.send({
+      const msg: StateMsg = {
         type: "state",
         p1: this.snapshotFighter(this.p1),
         p2: this.snapshotFighter(this.p2),
         gameOver: this.gameOver,
-      });
+      };
+      if (this.pendingSfx.length) {
+        msg.sfx = this.pendingSfx;
+        this.pendingSfx = [];
+      }
+      this.client.send(msg);
     }
   }
 
@@ -418,8 +465,15 @@ export class GameScene extends Phaser.Scene {
   private applyRemoteState(msg: StateMsg) {
     this.p1.applyRemoteState(msg.p1);
     this.p2.applyRemoteState(msg.p2);
+    for (const [key, volume] of msg.sfx ?? []) {
+      // Only our own sound effects, at a sane volume: the peer's message isn't trusted.
+      if (key.startsWith("sfx-") && this.cache.audio.has(key)) {
+        this.sound.play(key, { volume: Phaser.Math.Clamp(volume, 0, 1) });
+      }
+    }
     if (msg.gameOver && !this.gameOver) {
       this.gameOver = true;
+      this.refreshHud(); // update() stops after game over, so draw the final hit here
       const p1Alive = msg.p1.state !== "death";
       const p2Alive = msg.p2.state !== "death";
       this.showResult(p1Alive, p2Alive);
@@ -441,11 +495,16 @@ export class GameScene extends Phaser.Scene {
   }
 
   private showResult(p1Alive: boolean, p2Alive: boolean) {
-    const winner = !p1Alive && !p2Alive
-      ? "Draw"
-      : p1Alive
-        ? "Player 1 wins!"
-        : "Player 2 wins!";
+    let winner: string;
+    if (!p1Alive && !p2Alive) {
+      winner = "Draw";
+    } else if (this.mode === "online") {
+      // The host is P1, the guest P2.
+      const iWon = (this.role === "host") === p1Alive;
+      winner = iWon ? "You win!" : "You lose!";
+    } else {
+      winner = p1Alive ? "Player 1 wins!" : "Player 2 wins!";
+    }
 
     this.add.text(WORLD_W / 2, WORLD_H / 2 - 20, winner, {
       fontSize: "48px",

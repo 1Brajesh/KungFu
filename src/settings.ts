@@ -22,3 +22,31 @@ export function saveDifficulty(d: AIDifficulty) {
     // not remembered; harmless
   }
 }
+
+const MUTE_KEY = "kungfu-mute";
+const HOST_TOKEN_KEY = "kungfu-host-token";
+
+// Storage can throw (blocked site data, some private modes), so every access is guarded.
+function readItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeItem(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // not remembered; harmless
+  }
+}
+
+export const loadMuted = (): boolean => readItem(MUTE_KEY) === "1";
+export const saveMuted = (muted: boolean) => writeItem(MUTE_KEY, muted ? "1" : "0");
+
+export const loadHostToken = (): string => readItem(HOST_TOKEN_KEY) ?? "";
+export const saveHostToken = (token: string) => writeItem(HOST_TOKEN_KEY, token);
+export const clearHostToken = () => writeItem(HOST_TOKEN_KEY, null);
